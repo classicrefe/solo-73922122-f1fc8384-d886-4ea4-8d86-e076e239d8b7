@@ -75,3 +75,18 @@ class PourCreate(BaseModel):
         if all(line.packages == 0 for line in self.lines):
             raise ValueError("至少要有一色实际倒入整包")
         return self
+
+
+class SampleCreate(BaseModel):
+    """取样登记：从搅匀的墨里舀出试印小样，按整克数入账。"""
+
+    sample_no: str = Field(..., min_length=1, max_length=64, description="取样单号")
+    grams: int = Field(..., gt=0, description="舀出的整克数，须大于零并小于杯中总重")
+
+    @field_validator("sample_no")
+    @classmethod
+    def _sample_no_stripped(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("取样单号不能为空")
+        return value

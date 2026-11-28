@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+from fractions import Fraction
+from math import lcm
 
 from app.solver import solve_correction
 
@@ -250,3 +252,139 @@ def test_capacity_limit_30000_scale():
     for i, item in enumerate(plan["per_color"]):
         ratio = [3, 5, 7, 11][i]
         assert item["target_weight"] == ratio * plan["k"]
+
+
+def _brute_force_fractional(ratios, weights, capacity, packages):
+    """分数重量版穷举：k 限 1/D 格点（D 为各重量分母的最小公倍数）。"""
+    n = len(ratios)
+    ws = [Fraction(w) for w in weights]
+    den = lcm(*(w.denominator for w in ws))
+    ranges = [range(q + 1) for pkgs in packages for _net, q in pkgs]
+    best = None
+    for combo in itertools.product(*ranges):
+        idx = 0
+        added = [0] * n
+        total_added = 0
+        for i, pkgs in enumerate(packages):
+            for net, q in pkgs:
+                x = combo[idx]
+                idx += 1
+                added[i] += x * net
+                total_added += x * net
+        finals = [ws[i] + added[i] for i in range(n)]
+        ks = {finals[i] / ratios[i] for i in range(n)}
+        if len(ks) != 1:
+            continue
+        k = ks.pop()
+        if k <= 0:
+            continue
+        if all(w == 0 for w in ws) and k < 1:
+            continue  # 空杯不允许空补法
+        if (k * den).denominator != 1:
+            continue  # k 必须落在 1/D 格点上
+        if k * sum(ratios) > capacity:
+            continue
+        if best is None or total_added < best[0]:
+            best = (total_added, k, finals)
+    return best
+
+
+def test_bruteforce_cross_check_fractional():
+    # 分数重量（模拟取样后的杯中状态）与穷举逐一比对。
+    import random
+
+    random.seed(20261129)
+    for case in range(40):
+        n = random.randint(2, 3)
+        ratios = [random.randint(1, 5) for _ in range(n)]
+        den = random.choice([1, 2, 3, 4, 5, 6])
+        weights = [Fraction(random.randint(0, 24), den) for _ in range(n)]
+        total = sum(weights)
+        capacity = int(total) + random.randint(0, 40)
+        packages = []
+        for _ in range(n):
+            kinds = random.randint(1, 3)
+            nets = random.sample(range(1, 9), kinds)
+            packages.append([(net, random.randint(0, 4)) for net in nets])
+
+        plan = solve_correction(ratios, weights, capacity, packages)
+        best = _brute_force_fractional(ratios, weights, capacity, packages)
+        if best is None:
+            assert plan is None, f"case {case}: 求解器有解但穷举无解"
+            continue
+        assert plan is not None, f"case {case}: 穷举有解但求解器无解"
+        assert plan["added_total_grams"] == best[0]
+        assert plan["k"] == best[1]
+        for i, item in enumerate(plan["per_color"]):
+            assert item["target_weight"] == best[2][i]
+            assert item["current_weight"] == weights[i]
+            assert sum(line["added_grams"] for line in item["lines"]) == item["added_grams"]
+            assert item["added_grams"] == item["target_weight"] - item["current_weight"]
+            for line in item["lines"]:
+                stock = dict(packages[i])[line["net_weight"]]
+                assert line["add_packages"] <= stock
+
+
+def test_fractional_weights_after_sampling():
+    # 配比 (1,1)，取样后重量 (15/2, 9/2)：k 以 1/2 步进。
+    # k=15/2：青加 0、品红加 3（3g 包 ×1），总加 3g 最轻。
+    plan = solve_correction(
+        ratios=[1, 1],
+        weights=[Fraction(15, 2), Fraction(9, 2)],
+        capacity=300,
+        packages=[[(50, 4), (2, 6)], [(30, 5), (3, 8)]],
+    )
+    assert plan is not None
+    assert plan["k"] == Fraction(15, 2)
+    assert plan["added_total_grams"] == 3
+    assert plan["per_color"][0]["lines"] == []
+    assert plan["per_color"][1]["lines"] == [
+        {"net_weight": 3, "add_packages": 1, "added_grams": 3}
+    ]
+    assert plan["per_color"][0]["target_weight"] == Fraction(15, 2)
+    assert plan["per_color"][1]["target_weight"] == Fraction(15, 2)
+    assert plan["final_total_grams"] == 15
+
+
+def test_fractional_no_solution_incongruent():
+    # 配比 (1,1)，分数重量 (160/17, 112/17)：两色重量差 48/17 非整数，
+    # 整包加入永远无法使两色相等，即使 1g 包充足也无解。
+    plan = solve_correction(
+        ratios=[1, 1],
+        weights=[Fraction(160, 17), Fraction(112, 17)],
+        capacity=300,
+        packages=[[(1, 100)], [(1, 100)]],
+    )
+    assert plan is None
+
+
+def test_fractional_capacity_boundary():
+    # k=15/2 时总量恰为 15：容量 15 可行，容量 14 无解。
+    kwargs = dict(
+        ratios=[1, 1],
+        weights=[Fraction(15, 2), Fraction(9, 2)],
+        packages=[[(2, 6)], [(3, 8)]],
+    )
+    plan = solve_correction(capacity=15, **kwargs)
+    assert plan is not None
+    assert plan["final_total_grams"] == 15
+    assert solve_correction(capacity=14, **kwargs) is None
+
+
+def test_fractional_mixed_denominators():
+    # 分母不同（2 与 6）时按最小公倍数 6 步进。
+    # 配比 (3,1)，重量 (1/2, 5/6)：k=5/6 时目标 (5/2, 5/6)，
+    # 第一色加 2g（1g 包 ×2）、第二色加 0，总加 2g。
+    plan = solve_correction(
+        ratios=[3, 1],
+        weights=[Fraction(1, 2), Fraction(5, 6)],
+        capacity=100,
+        packages=[[(1, 20)], [(1, 20)]],
+    )
+    assert plan is not None
+    assert plan["k"] == Fraction(5, 6)
+    assert plan["added_total_grams"] == 2
+    assert plan["per_color"][0]["lines"] == [
+        {"net_weight": 1, "add_packages": 2, "added_grams": 2}
+    ]
+    assert plan["per_color"][1]["lines"] == []
